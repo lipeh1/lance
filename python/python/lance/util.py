@@ -295,7 +295,10 @@ def validate_vector_index(
     pass_threshold: float = 1.0,
 ):
     """Run in-sample queries and make sure that the recall
-    for k=1 is very high (should be near 100%)
+    for k=1 is very high (should be near 100%).
+
+    Each multivector row is one cosine query. Empty rows and rows with
+    missing, NaN or zero-norm tokens are excluded from the check.
 
     Parameters
     ----------
@@ -319,9 +322,9 @@ def validate_vector_index(
         if sample_size is None
         else dataset.sample(sample_size, columns=[column])
     )
-    vecs = _extract_column(data, column).to_numpy(zero_copy_only=False)
+    vecs = _validation_vectors(_extract_column(data, column))
     passes = 0
-    total = len(vecs)
+    total = len(data)
     metric = _index_metric(dataset, column)
 
     for vec in vecs:
@@ -352,7 +355,9 @@ def validate_vector_index(
             tolerance = 1e-5 * max(1.0, abs(self_distance))
             passes += 1 if distance <= self_distance + tolerance else 0
         else:
-            passes += 1 if abs(distance) < 1e-6 else 0
+            # Multivector distance sums one cosine distance per query token.
+            tokens = len(vec) if vec.ndim == 2 else 1
+            passes += 1 if abs(distance) < 1e-6 * tokens else 0
 
     if total == 0:
         return
@@ -360,6 +365,23 @@ def validate_vector_index(
         raise ValueError(
             f"Vector index failed sanity check, only {passes}/{total} passed"
         )
+
+
+def _validation_vectors(column: pa.ChunkedArray):
+    if not (pa.types.is_list(column.type) or pa.types.is_large_list(column.type)):
+        yield from column.to_numpy(zero_copy_only=False)
+        return
+
+    # A multivector row converts to an object array of arrays in NumPy.
+    # Keep its tokens together as one numeric query, even for ragged batches.
+    for row in column:
+        if not row.is_valid or not len(row) or row.values.null_count:
+            yield None
+            continue
+        values = row.values.flatten().to_numpy(zero_copy_only=False)
+        query = values.reshape(len(row), -1)
+        # Multivectors use cosine, which requires a direction for every token.
+        yield query if np.any(query, axis=1).all() else None
 
 
 def _extract_column(data: pa.Table, column: str):

@@ -1440,6 +1440,57 @@ def test_validate_vector_index_does_not_read_payload(tmp_path, sample_size):
     assert dataset.io_stats_incremental().read_bytes < width
 
 
+@pytest.mark.parametrize("sample_size", [None, 6])
+def test_validate_multivector_index(tmp_path, sample_size, monkeypatch):
+    vectors = pa.array(
+        [
+            [[1, 0], [0, 1]],
+            None,
+            [],
+            [[-1, 0], [0, -1], [1, 1]],
+            [[0, 0], [1, 0]],
+            [[np.nan, 1]],
+        ],
+        type=pa.list_(pa.list_(pa.float32(), 2)),
+    )
+    dataset = lance.write_dataset(
+        pa.table({"vector": vectors}), tmp_path, max_rows_per_file=3
+    )
+    dataset.create_index("vector", "IVF_FLAT", num_partitions=1, metric="cosine")
+
+    queries = []
+    to_table = dataset.to_table
+
+    def record_queries(*args, **kwargs):
+        if "nearest" in kwargs:
+            queries.append(kwargs["nearest"]["q"].shape)
+        return to_table(*args, **kwargs)
+
+    monkeypatch.setattr(dataset, "to_table", record_queries)
+    validate_vector_index(dataset, "vector", sample_size=sample_size)
+    assert sorted(queries) == [(2, 2), (3, 2)]
+
+
+def test_validate_multivector_index_distance_tolerance(tmp_path, monkeypatch):
+    vectors = pa.array(
+        [[[1, 0]], [[1, 0], [0, 1]]], type=pa.list_(pa.list_(pa.float32(), 2))
+    )
+    dataset = lance.write_dataset(pa.table({"vector": vectors}), tmp_path)
+    dataset.create_index("vector", "IVF_FLAT", num_partitions=1, metric="cosine")
+    to_table = dataset.to_table
+
+    def same_distance(*args, **kwargs):
+        if "nearest" in kwargs:
+            return pa.table({"_distance": [1.5e-6]})
+        return to_table(*args, **kwargs)
+
+    # The same accumulated error exceeds the tolerance for one token but not two.
+    monkeypatch.setattr(dataset, "to_table", same_distance)
+    validate_vector_index(dataset, "vector", pass_threshold=0.5)
+    with pytest.raises(ValueError, match="only 1/2 passed"):
+        validate_vector_index(dataset, "vector")
+
+
 def test_validate_vector_index_dot_metric(tmp_path):
     # The dot distance of a vector to itself is 1 - |v|^2, so an exact index
     # must still pass the in-sample check.
